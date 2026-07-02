@@ -1,0 +1,53 @@
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDEs
+.vscode/
+.idea/
+
+# =========================
+# ML models
+# =========================
+*.pth
+*.pt
+*.h5
+*.ckpt
+*.onnx
+*.pkl
+*.joblib
+
+# =========================
+# Datasets
+# =========================
+dataset/
+data/
+
+# =========================
+# Outputs
+# =========================
+outputs/
+results/
+
+# =========================
+# Node
+# =========================
+node_modules/
+
+# =========================
+# OS files
+# =========================
+.DS_Store
+Thumbs.db
