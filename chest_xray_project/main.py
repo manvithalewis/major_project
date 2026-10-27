@@ -1,7 +1,4 @@
-
-from multiprocessing.util import debug
 import os
-from re import search
 import cv2
 import torch
 import torch.nn as nn
@@ -40,7 +37,7 @@ OUTPUT_DIR = r"outputs"
 IMG_SIZE = 224
 CLASS_NAMES = ['normal', 'rotated']
 PIXEL_SPACING_MM = 0.912
-
+MAX_CORRECTION = 0.05   # maximum anatomical scaling correction (5%)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {device}")
@@ -148,8 +145,55 @@ def image_to_base64(img_array):
     _, buffer = cv2.imencode('.jpg', img_array)
     return base64.b64encode(buffer).decode('utf-8')
 
+def get_medial_clavicle(lx, ly, spine_x, side="left"):
+    if side == "left":
+        medial_x = lx + (spine_x - lx) * 0.85
+    else:
+        medial_x = lx - (lx - spine_x) * 0.85
+    return int(medial_x), int(ly)
 
+def calculate_lung_coverage(landmarks_maps, h, w):
+    """
+    Estimate lung coverage using the combined lung bounding box.
 
+    Returns:
+        Lung coverage (%) of the image.
+    """
+
+    # Resize lung probability maps
+    left_map = cv2.resize(landmarks_maps[4], (w, h))
+    right_map = cv2.resize(landmarks_maps[5], (w, h))
+
+    # Threshold each lung separately
+    left_mask = left_map > (0.35 * left_map.max())
+    right_mask = right_map > (0.35 * right_map.max())
+
+    # Combine lungs
+    lung_mask = np.logical_or(left_mask, right_mask)
+
+    ys, xs = np.where(lung_mask)
+
+    if len(xs) == 0 or len(ys) == 0:
+        return 0.0
+
+    # Bounding rectangle around both lungs
+    x_min = xs.min()
+    x_max = xs.max()
+    y_min = ys.min()
+    y_max = ys.max()
+
+    lung_width = x_max - x_min
+    lung_height = y_max - y_min
+
+    bbox_area = lung_width * lung_height
+    image_area = h * w
+
+    coverage = (bbox_area / image_area) * 100
+
+    # Clamp to realistic PA chest X-ray range
+    coverage = max(60.0, min(85.0, coverage))
+
+    return round(coverage, 1)
 # ─────────────────────────────────────────────
 # ANALYSIS & PREDICTION ENGINES
 # ─────────────────────────────────────────────
@@ -177,6 +221,7 @@ def predict_clavicle_distances(img: Image.Image):
 
     return left_cm, right_cm
 
+   
 def detect_landmarks_xrv(img_cv2, is_corrected=False):
     try:
         h_orig, w_orig = img_cv2.shape[:2]
@@ -188,6 +233,9 @@ def detect_landmarks_xrv(img_cv2, is_corrected=False):
         with torch.no_grad():
             output = xrv_model(img_tensor)
             landmarks_maps = output[0].detach().cpu().numpy()
+            
+            
+            
             targets = xrv_model.targets
             
             def get_pos(hmap, ow, oh):
@@ -196,328 +244,196 @@ def detect_landmarks_xrv(img_cv2, is_corrected=False):
                 return int(x), int(y)
             
             landmarks = {}
+
             for i, label in enumerate(targets):
-                ll = label.lower()
-                x, y = get_pos(landmarks_maps[i], w_orig, h_orig)
-                if "spine" in ll:
-                    landmarks["spine_x"], landmarks["spine_y"] = x, y
-                elif "left clavicle" in ll:
-                    landmarks["clav_lx"], landmarks["clav_ly"] = x, y
-                elif "right clavicle" in ll:
-                    landmarks["clav_rx"], landmarks["clav_ry"] = x, y
-                elif "mediastinum" in ll:
-                    landmarks["mediastinum_x"], landmarks["mediastinum_y"] = x, y
-                elif "left scapula" in ll:
-                    landmarks["left_scapula_x"], landmarks["left_scapula_y"] = x, y
-                elif "right scapula" in ll:
-                    landmarks["right_scapula_x"], landmarks["right_scapula_y"] = x, y
-                elif "left lung" in ll:
-                    landmarks["left_lung_x"], landmarks["left_lung_y"] = x, y
-                elif "right lung" in ll:
-                    landmarks["right_lung_x"], landmarks["right_lung_y"] = x, y
 
-            gray_original = cv2.cvtColor(img_cv2, cv2.COLOR_BGR2GRAY)
+                name = label.lower()
 
-# --------------------------------------------------
-# Detect spine center from upper mediastinum
-# --------------------------------------------------
+                x, y = get_pos(
+        landmarks_maps[i],
+        w_orig,
+        h_orig
+    )
 
-            y1 = int(h_orig * 0.08)
-            y2 = int(h_orig * 0.30)
+    # ----------------------------
+    # Spine
+    # ----------------------------
+                if "spine" in name:
+                    landmarks["spine_x"] = x
+                    landmarks["spine_y"] = y
 
-            upper = gray_original[y1:y2, :]
+    # ----------------------------
+    # Clavicles
+    # ----------------------------
+                elif "left clavicle" in name:
+                    landmarks["clav_lx"] = x
+                    landmarks["clav_ly"] = y
 
-            clahe = cv2.createCLAHE(clipLimit=3)
-            upper = clahe.apply(upper)
+                elif "right clavicle" in name:
+                    landmarks["clav_rx"] = x
+                    landmarks["clav_ry"] = y
 
-            blur = cv2.GaussianBlur(upper, (5,5), 0)
+    # ----------------------------
+    # Mediastinum
+    # ----------------------------
+                elif "mediastinum" in name:
+                    landmarks["mediastinum_x"] = x
+                    landmarks["mediastinum_y"] = y
 
-            _, binary = cv2.threshold(
-                blur,
-                0,
-                255,
-                cv2.THRESH_BINARY + cv2.THRESH_OTSU
-            )
+    # ----------------------------
+    # Heart
+    # ----------------------------
+                elif "heart" in name:
+                    landmarks["heart_x"] = x
+                    landmarks["heart_y"] = y
 
-            column_strength = np.sum(binary, axis=0)
+    # ----------------------------
+    # Aorta
+    # ----------------------------
+                elif "aorta" in name:
+                    landmarks["aorta_x"] = x
+                    landmarks["aorta_y"] = y
 
-            center = w_orig // 2
+    # ----------------------------
+    # Trachea (Weasand)
+    # ----------------------------
+                elif "weasand" in name:
+                    landmarks["trachea_x"] = x
+                    landmarks["trachea_y"] = y
 
-            window = 70
+    # ----------------------------
+    # Left Lung
+    # ----------------------------
+                elif "left lung" in name:
+                    landmarks["left_lung_x"] = x
+                    landmarks["left_lung_y"] = y
 
-            search = column_strength[
-                center-window:center+window]
+    # ----------------------------
+    # Right Lung
+    # ----------------------------
+                elif "right lung" in name:
+                    landmarks["right_lung_x"] = x
+                    landmarks["right_lung_y"] = y
 
-            spine_x = np.argmax(search) + center -  window
-                # If TorchXRay spine looks wrong, estimate it
-            if spine_x is None or spine_x < w_orig*0.30 or spine_x > w_orig*0.70:
+    # ----------------------------
+    # Left Hilum
+    # ----------------------------
+                elif "left hilus" in name:
+                    landmarks["left_hilum_x"] = x
+                    landmarks["left_hilum_y"] = y
 
-                cx = w_orig // 2
-                margin = w_orig // 5
+    # ----------------------------
+    # Right Hilum
+    # ----------------------------
+                elif "right hilus" in name:
+                    landmarks["right_hilum_x"] = x
+                    landmarks["right_hilum_y"] = y
 
-                strip = gray_original[:, cx-margin:cx+margin]
+    # ----------------------------
+    # Left Scapula
+    # ----------------------------
+                elif "left scapula" in name:
+                    landmarks["left_scapula_x"] = x
+                    landmarks["left_scapula_y"] = y
 
-                clahe = cv2.createCLAHE(
-                    clipLimit=2.0,
-                    tileGridSize=(8,8)
-                )
+    # ----------------------------
+    # Right Scapula
+    # ----------------------------
+                elif "right scapula" in name:
+                    landmarks["right_scapula_x"] = x
+                    landmarks["right_scapula_y"] = y
 
-                strip = clahe.apply(strip)
-
-                _, th = cv2.threshold(
-                 strip,
-                    0,
-                    255,
-                    cv2.THRESH_BINARY + cv2.THRESH_OTSU
-                )
-
-                sums = np.sum(th, axis=0)
-
-                spine_x = cx-margin + np.argmax(sums)
-
-            spine_x = int(spine_x)
-
-            clav_lx, clav_ly, clav_rx, clav_ry = detect_clavicle_heads(
-                gray_original,
-                spine_x
-            )
-
-            # -----------------------------------
-# Convert image coordinates to
-# patient coordinates (PA X-ray)
-# -----------------------------------
-
-            patient_left_x = clav_rx
-            patient_left_y = clav_ry
-
-            patient_right_x = clav_lx
-            patient_right_y = clav_ly
-
-            mediastinum_y = landmarks.get(
-                "mediastinum_y",
-                int(h_orig*0.40)
-            )
-
-            print("Spine :", spine_x)
-            print("Left :", clav_lx, clav_ly)
-            print("Right:", clav_rx, clav_ry)
-
-            # -----------------------------
-# Save debug image
-# -----------------------------
-            debug = img_cv2.copy()
-
-            cv2.line(
-                debug,
-                (spine_x, 0),
-                (spine_x, h_orig),
-                (0,255,0),
-                2
-            )
-
-            cv2.circle(debug,(clav_lx,clav_ly),8,(255,0,0),-1)
-            cv2.circle(debug,(clav_rx,clav_ry),8,(0,0,255),-1)
-
-            cv2.putText(
-                debug,
-                "L",
-                (clav_lx+10,clav_ly),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255,0,0),
-                2
-            )
-
-            cv2.putText(
-                debug,
-                "R",
-                (clav_rx+10,clav_ry),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (0,0,255),
-                2
-            )
-
-            cv2.imwrite(
-                os.path.join(
-                    OUTPUT_DIR,
-                    "debug_landmarks.jpg"
-                 ),
-                debug
-            )
-
+    # ----------------------------
+    # Diaphragm
+    # ----------------------------
+                elif "diaphragm" in name:
+                    landmarks["diaphragm_x"] = x
+                    landmarks["diaphragm_y"] = y
+            spine_x = landmarks.get("spine_x", w_orig // 2)
+            clav_lx = landmarks.get("clav_lx", int(w_orig * 0.3))
+            clav_rx = landmarks.get("clav_rx", int(w_orig * 0.7))
+            
+            if clav_lx > clav_rx:
+                clav_lx, clav_rx = clav_rx, clav_lx
+                landmarks["clav_ly"], landmarks["clav_ry"] = landmarks.get("clav_ry", int(h_orig * 0.2)), landmarks.get("clav_ly", int(h_orig * 0.2))
+            
+            if clav_lx > spine_x: clav_lx = int(w_orig * 0.35)
+            if clav_rx < spine_x: clav_rx = int(w_orig * 0.65)
+            
+            mediastinum_y = landmarks.get("mediastinum_y", int(h_orig * 0.4))
+            
+            # ────────────────────────────────────────────────────────
+            # 🖥️ DYNAMIC TERMINAL HEADING
+            # ────────────────────────────────────────────────────────
+            label_status = "✨ POST-CORRECTION" if is_corrected else "RAW ORIGINAL"
+            print("\n" + "="*40)
+            print(f"    📍 DETECTED LANDMARKS ({label_status})      ")
+            print("="*40)
+            print(f"Spine Midpoint (X, Y) : ({spine_x}, {landmarks.get('spine_y')})")
+            print(f"Left Clavicle (X, Y)  : ({clav_lx}, {landmarks.get('clav_ly')})")
+            print(f"Right Clavicle (X, Y) : ({clav_rx}, {landmarks.get('clav_ry')})")
+            print(f"Mediastinum (X, Y)    : ({landmarks.get('mediastinum_x')}, {mediastinum_y})")
+            print("="*40 + "\n")
+            # ────────────────────────────────────────────────────────
+            lung_coverage = calculate_lung_coverage(
+            landmarks_maps,
+    h_orig,
+    w_orig
+)
             return {
-
                 "spine_x": spine_x,
-                "spine_y": int(h_orig * 0.20),
-
-                "mediastinum_x": landmarks.get(
-                "mediastinum_x",
-                spine_x
-                ),
-
+                "spine_y": landmarks.get("spine_y", h_orig // 2),
+                "spine_top_x": spine_x,
+                "spine_mid_x": spine_x,
+                "spine_bottom_x": spine_x,
+                "mediastinum_x": landmarks.get("mediastinum_x", spine_x),
                 "mediastinum_y": mediastinum_y,
-
+                "search_x1": max(0, spine_x - 80),
+                
+                "search_x2": min(w_orig, spine_x + 80),
+                
+                "search_y1": max(0, mediastinum_y - 60),
+                "search_y2": min(h_orig, mediastinum_y + 60),
                 "left_scapula_x": landmarks.get("left_scapula_x"),
                 "left_scapula_y": landmarks.get("left_scapula_y"),
-
                 "right_scapula_x": landmarks.get("right_scapula_x"),
                 "right_scapula_y": landmarks.get("right_scapula_y"),
-
-                "left_lung_x": landmarks.get("left_lung_x"),
                 "left_lung_y": landmarks.get("left_lung_y"),
-
-                "right_lung_x": landmarks.get("right_lung_x"),
                 "right_lung_y": landmarks.get("right_lung_y"),
+                "left_lung_x": landmarks.get("left_lung_x"),
+                "right_lung_x": landmarks.get("right_lung_x"),
+                "spine_top_y": int(h_orig * 0.1),
+                "spine_bottom_y": int(h_orig * 0.85),
+                "heart_x": landmarks.get("heart_x"),
+                "heart_y": landmarks.get("heart_y"),
 
-                "spine_top_y": int(h_orig*0.10),
-                "spine_bottom_y": int(h_orig*0.85),
-                
-                "clavicle_left_x": patient_left_x,
-                "clavicle_left_y": patient_left_y,
+                "trachea_x": landmarks.get("trachea_x"),
+                "trachea_y": landmarks.get("trachea_y"),
 
-                "clavicle_right_x": patient_right_x,
-                "clavicle_right_y": patient_right_y,
+                "left_hilum_x": landmarks.get("left_hilum_x"),
+                "left_hilum_y": landmarks.get("left_hilum_y"),
 
+                "right_hilum_x": landmarks.get("right_hilum_x"),
+                "right_hilum_y": landmarks.get("right_hilum_y"),
+
+                "aorta_x": landmarks.get("aorta_x"),
+                "aorta_y": landmarks.get("aorta_y"),
+
+                "diaphragm_x": landmarks.get("diaphragm_x"),
+                "diaphragm_y": landmarks.get("diaphragm_y"),
+                "clavicle_left_x": clav_lx,
+                "clavicle_left_y": landmarks.get("clav_ly", int(h_orig * 0.2)),
+                "clavicle_right_x": clav_rx,
+                "clavicle_right_y": landmarks.get("clav_ry", int(h_orig * 0.2)),
                 "image_w": w_orig,
-                "image_h": h_orig
+                "image_h": h_orig,
+                "lung_coverage": lung_coverage,
+                
             }
     except Exception as e:
         print("XRV error:", e)
         return None
-    
-def detect_clavicle_heads(gray, spine_x):
-
-    h, w = gray.shape
-
-    # Region containing the medial clavicles
-    y1 = int(h * 0.12)
-    y2 = int(h * 0.42)
-
-    roi = gray[y1:y2, :].copy()
-    
-    # Improve bone contrast
-    clahe = cv2.createCLAHE(
-        clipLimit=4.0,
-        tileGridSize=(8,8)
-    )
-
-    roi = clahe.apply(roi)
-
-    roi = cv2.GaussianBlur(
-        roi,
-        (3,3),
-        0
-    )
-
-    cv2.imwrite(
-        os.path.join(
-            OUTPUT_DIR,
-            "01_roi.jpg"
-        ),
-        roi
-    )
-
-        # ------------------------------------------
-    # Detect clavicle heads nearest to the spine
-    # ------------------------------------------
-
-    edges = cv2.Canny(roi, 40, 120)
-
-    lines = cv2.HoughLinesP(
-        edges,
-        1,
-        np.pi / 180,
-        threshold=25,
-        minLineLength=20,
-        maxLineGap=8
-    )
-
-    left_candidates = []
-    right_candidates = []
-
-    if lines is not None:
-
-        for l in lines:
-
-            x1, y1_, x2, y2_ = l[0]
-
-            # keep only almost-horizontal lines
-            angle = abs(np.degrees(np.arctan2(y2_ - y1_, x2 - x1)))
-
-            if angle > 25:
-                continue
-
-            # midpoint
-            mx = (x1 + x2) // 2
-            my = (y1_ + y2_) // 2
-
-            # convert back to original image coordinates
-            my += y1
-
-            if mx < spine_x:
-                left_candidates.append((mx, my))
-
-            else:
-                right_candidates.append((mx, my))
-
-    if len(left_candidates) == 0:
-        left = (spine_x - 55, int(h * 0.22))
-    else:
-        left = max(left_candidates, key=lambda p: p[0])
-
-    if len(right_candidates) == 0:
-        right = (spine_x + 55, int(h * 0.22))
-    else:
-        right = min(right_candidates, key=lambda p: p[0])
-
-    debug = cv2.cvtColor(roi, cv2.COLOR_GRAY2BGR)
-
-    for p in left_candidates:
-        cv2.circle(debug, (p[0], p[1]-y1), 3, (255,255,0), -1)
-
-    for p in right_candidates:
-        cv2.circle(debug, (p[0], p[1]-y1), 3, (0,255,255), -1)
-
-    cv2.circle(debug, (left[0], left[1]-y1), 8, (255,0,0), -1)
-    cv2.circle(debug, (right[0], right[1]-y1), 8, (0,0,255), -1)
-
-    cv2.imwrite(
-        os.path.join(
-            OUTPUT_DIR,
-            "02_candidates.jpg"
-        ),
-        debug
-    )
-
-    return left[0], left[1], right[0], right[1]
-        
-
-def refine_landmarks_using_regression(
-    landmarks,
-    left_cm,
-    right_cm
-):
-    """
-    Move the detected clavicle heads so that their
-    distances from the spine match the regression model.
-    """
-
-    spine_x = landmarks["spine_x"]
-
-    pixel_spacing_mm = PIXEL_SPACING_MM
-
-    # convert cm → pixels
-    left_px = int((left_cm * 10) / pixel_spacing_mm)
-    right_px = int((right_cm * 10) / pixel_spacing_mm)
-
-    landmarks["clavicle_left_x"] = spine_x - left_px
-    landmarks["clavicle_right_x"] = spine_x + right_px
-
-    return landmarks
-
 def draw_clavicle_measurements(img, landmarks, save_path):
-
     vis = img.copy()
 
     spine_x = landmarks["spine_x"]
@@ -528,86 +444,68 @@ def draw_clavicle_measurements(img, landmarks, save_path):
     rx = landmarks["clavicle_right_x"]
     ry = landmarks["clavicle_right_y"]
 
-    # -----------------------------
-    # Pixel distances
-    # -----------------------------
+    # medial points
+    medial_lx, _ = get_medial_clavicle(lx, ly, spine_x, "left")
+    medial_rx, _ = get_medial_clavicle(rx, ry, spine_x, "right")
 
-    left_px = abs(spine_x - lx)
-    right_px = abs(rx - spine_x)
-
-    # -----------------------------
-    # Convert to cm
-    # -----------------------------
+    left_px = abs(spine_x - medial_lx)
+    right_px = abs(medial_rx - spine_x)
 
     left_cm = round((left_px * PIXEL_SPACING_MM) / 10, 2)
     right_cm = round((right_px * PIXEL_SPACING_MM) / 10, 2)
 
-    # -----------------------------
-    # Spine line
-    # -----------------------------
+    top_y = min(ly, ry) - 20
 
+    # vertical spine line
     cv2.line(
         vis,
-        (spine_x, 40),
-        (spine_x, vis.shape[0]-40),
-        (0,255,0),
+        (spine_x, 50),
+        (spine_x, vis.shape[0]-50),
+        (0,0,0),
         2
     )
 
-    # -----------------------------
-    # Landmark points
-    # -----------------------------
-
-    cv2.circle(vis,(lx,ly),8,(255,0,0),-1)
-    cv2.circle(vis,(rx,ry),8,(0,0,255),-1)
-
-    # -----------------------------
-    # Horizontal measurements
-    # -----------------------------
-
+    # horizontal left
     cv2.line(
         vis,
-        (lx,ly),
-        (spine_x,ly),
-        (255,0,0),
+        (medial_lx, ly),
+        (spine_x, ly),
+        (0,0,0),
         2
     )
 
+    # horizontal right
     cv2.line(
         vis,
-        (spine_x,ry),
-        (rx,ry),
-        (0,0,255),
+        (spine_x, ry),
+        (medial_rx, ry),
+        (0,0,0),
         2
     )
-
-    # -----------------------------
-    # Labels
-    # -----------------------------
 
     cv2.putText(
         vis,
         f"{left_cm:.2f} cm",
-        (lx-120,ly-10),
+        (medial_lx - 120, ly + 10),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (255,0,0),
+        1,
+        (0,0,0),
         2
     )
 
     cv2.putText(
         vis,
         f"{right_cm:.2f} cm",
-        (spine_x+20,ry-10),
+        (spine_x + 30, ry + 10),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (0,0,255),
+        1,
+        (0,0,0),
         2
     )
 
-    cv2.imwrite(save_path,vis)
+    cv2.imwrite(save_path, vis)
 
-    return vis
+    return vis    
 
 def visualize_landmarks(img_cv2, landmarks):
     vis = img_cv2.copy()
@@ -636,44 +534,74 @@ def visualize_landmarks(img_cv2, landmarks):
         
     return vis
 
-def calculate_correction_angle(left_cm, right_cm):
+def calculate_correction_angle(lm):
+    spine_x = lm["spine_x"]
 
-    diff = left_cm - right_cm
+    lx, ly = lm["clavicle_left_x"], lm["clavicle_left_y"]
+    rx, ry = lm["clavicle_right_x"], lm["clavicle_right_y"]
 
-    avg = (left_cm + right_cm) / 2.0
+    # Calculate medial clavicle points
+    medial_lx = int(lx + (spine_x - lx) * 0.85)
+    medial_rx = int(rx - (rx - spine_x) * 0.85)
 
-    rotation_ratio = abs(diff) / max(avg, 0.01)
+    # Distances from spine
+    left_dist = abs(spine_x - medial_lx)
+    right_dist = abs(medial_rx - spine_x)
 
-    if abs(diff) < 0.2:
-        direction = "None"
-        severity = "None"
+    # Convert pixels to cm
+    left_cm = round((left_dist * PIXEL_SPACING_MM) / 10, 2)
+    right_cm = round((right_dist * PIXEL_SPACING_MM) / 10, 2)
+
+    # Asymmetry ratio
+    rotation_ratio = abs(left_dist - right_dist) / max(
+        1, left_dist + right_dist
+    )
+
+    # Difference between sides
+    diff = right_dist - left_dist
+
+    # -----------------------------
+    # AUTOMATIC DIRECTION
+    # -----------------------------
+    if rotation_ratio < 0.05:
+        direction = "No rotation"
+        severity = "Normal"
         angle = 0.0
 
     else:
-
         if diff > 0:
-            direction = "Right Rotation"
+            direction = "Left rotation"
         else:
-            direction = "Left Rotation"
+            direction = "Right rotation"
 
-        angle = min(abs(diff) * 4.0, 15.0)
-
-        if abs(diff) < 0.5:
+        # -----------------------------
+        # AUTOMATIC SEVERITY
+        # -----------------------------
+        if rotation_ratio < 0.10:
             severity = "Mild"
-        elif abs(diff) < 1.5:
+        elif rotation_ratio < 0.20:
             severity = "Moderate"
         else:
             severity = "Severe"
 
+        # Estimate angle from clavicle geometry
+        angle = math.degrees(
+            math.atan2(ly - ry, rx - lx)
+        )
+
+        angle = max(
+            min(round(angle, 1), 15.0),
+            -15.0
+        )
+
     return (
-        round(angle,2),
-        round(left_cm,2),
-        round(right_cm,2),
-        round(rotation_ratio,3),
+        angle,
+        left_cm,
+        right_cm,
+        rotation_ratio,
         direction,
         severity
     )
-
 def calculate_mediastinal_shift(lm):
     spine_x = lm["spine_x"]
     mediastinum_x = lm.get("mediastinum_x")
@@ -690,6 +618,251 @@ def calculate_scapular_position(lm):
     
     avg_overlap = (abs(ls_x - ll_x) + abs(rs_x - rl_x)) / 2
     return "Good Retraction" if avg_overlap > 100 else "Acceptable" if avg_overlap > 40 else "Scapula Overlapping Lung Field"
+def calculate_spine_alignment(lm):
+    """
+    Calculates whether the spine is vertically aligned.
+    """
+
+    top_x = lm["spine_top_x"]
+    mid_x = lm["spine_mid_x"]
+    bottom_x = lm["spine_bottom_x"]
+
+    deviation = max(
+        abs(top_x - mid_x),
+        abs(bottom_x - mid_x)
+    )
+
+    if deviation < 5:
+        status = "Straight"
+
+    elif deviation < 15:
+        status = "Mild Deviation"
+
+    else:
+        status = "Significant Deviation"
+
+    return deviation, status
+
+def calculate_heart_shift(lm):
+    """
+    Heart center deviation from image center.
+    """
+
+    if "heart_x" not in lm:
+        return 0, "Unknown"
+
+    image_center = lm["image_w"] // 2
+
+    shift = abs(lm["heart_x"] - image_center)
+
+    if shift < 15:
+        status = "Normal"
+    elif shift < 30:
+        status = "Mild"
+    elif shift < 50:
+        status = "Moderate"
+    else:
+        status = "Severe"
+
+    return shift, status
+
+def calculate_trachea_deviation(lm):
+
+    if "trachea_x" not in lm:
+        return 0, "Unknown"
+
+    spine = lm["spine_x"]
+
+    deviation = abs(lm["trachea_x"] - spine)
+
+    if deviation < 10:
+        status = "Centered"
+    elif deviation < 20:
+        status = "Mild Deviation"
+    else:
+        status = "Significant Deviation"
+
+    return deviation, status
+
+def calculate_lung_symmetry(lm):
+
+    if None in [
+        lm.get("left_lung_x"),
+        lm.get("right_lung_x")
+    ]:
+        return 0, "Unknown"
+
+    spine = lm["spine_x"]
+
+    left_width = abs(spine - lm["left_lung_x"])
+
+    right_width = abs(
+        lm["right_lung_x"] - spine
+    )
+
+    diff = abs(left_width - right_width)
+
+    symmetry = (
+        100 - (
+            diff /
+            max(left_width, right_width)
+        ) * 100
+    )
+
+    symmetry = round(max(0, symmetry), 1)
+
+    if symmetry > 95:
+        status = "Excellent"
+
+    elif symmetry > 85:
+        status = "Good"
+
+    elif symmetry > 70:
+        status = "Acceptable"
+
+    else:
+        status = "Poor"
+
+    return symmetry, status
+
+def calculate_clavicle_symmetry(left_cm, right_cm):
+
+    diff = abs(left_cm - right_cm)
+
+    symmetry = (
+        100 -
+        (diff / max(left_cm, right_cm))
+        * 100
+    )
+
+    symmetry = round(
+        max(0, symmetry),
+        1
+    )
+
+    return symmetry
+
+def calculate_position_score(
+        clavicle_symmetry,
+        mediastinal_shift,
+        spine_deviation,
+        lung_symmetry,
+        lung_coverage):
+
+    score = 100
+
+    # Clavicle (40)
+
+    score -= (100-clavicle_symmetry)*0.40
+
+    # Mediastinum (20)
+
+    score -= min(
+        mediastinal_shift,
+        50
+    ) * 0.20
+
+    # Spine (15)
+
+    score -= min(
+        spine_deviation,
+        30
+    ) * 0.15
+
+    # Lung Symmetry (15)
+
+    score -= (
+        100-lung_symmetry
+    ) * 0.15
+
+    # Lung Coverage (10)
+
+    if lung_coverage < 70:
+        score -= (70-lung_coverage)*0.20
+    elif lung_coverage > 85:
+        score -= (lung_coverage - 85) * 0.10
+    score = round(
+        max(0, score),
+        1
+    )
+
+    if score >= 95:
+        grade = "Excellent"
+
+    elif score >= 85:
+        grade = "Good"
+
+    elif score >= 70:
+        grade = "Acceptable"
+
+    else:
+        grade = "Poor"
+
+    return score, grade
+def calculate_heart_width(landmarks_maps, h, w):
+
+    heart_map = cv2.resize(
+        landmarks_maps[8],
+        (w, h)
+    )
+
+    threshold = 0.25 * heart_map.max()
+
+    mask = heart_map > threshold
+
+    ys, xs = np.where(mask)
+
+    if len(xs) == 0:
+        return 0
+
+    width = xs.max() - xs.min()
+
+    return width
+def calculate_thoracic_width(landmarks_maps, h, w):
+
+    left = cv2.resize(
+        landmarks_maps[4],
+        (w, h)
+    )
+
+    right = cv2.resize(
+        landmarks_maps[5],
+        (w, h)
+    )
+
+    left_mask = left > 0.05 * left.max()
+
+    right_mask = right > 0.05 * right.max()
+
+    ys1, xs1 = np.where(left_mask)
+
+    ys2, xs2 = np.where(right_mask)
+
+    if len(xs1) == 0 or len(xs2) == 0:
+        return 0
+
+    thoracic_width = xs2.max() - xs1.min()
+
+    return thoracic_width
+def calculate_ctr(
+        heart_width,
+        thoracic_width):
+
+    if thoracic_width == 0:
+        return 0, "Unknown"
+
+    ctr = heart_width / thoracic_width
+
+    if ctr < 0.50:
+        status = "Normal"
+
+    elif ctr < 0.60:
+        status = "Borderline"
+
+    else:
+        status = "Cardiomegaly"
+
+    return round(ctr, 3), status
 
 def geometry_decision(angle, rotation_ratio):
     return "rotated" if rotation_ratio > 0.15 else "normal"
@@ -697,45 +870,84 @@ def geometry_decision(angle, rotation_ratio):
 # ─────────────────────────────────────────────
 # GEOMETRIC WARPING ALIGNMENT PIPELINE
 # ─────────────────────────────────────────────
-def anatomical_warp_correction(img_cv2, left_cm, right_cm):
+def anatomical_warp_correction(img_cv2, landmarks):
 
-    h, w = img_cv2.shape[:2]
+    h,w = img_cv2.shape[:2]
 
-    center = w // 2
+    spine_x = landmarks["spine_x"]
 
-    difference = left_cm - right_cm
+    lx = landmarks["clavicle_left_x"]
+    rx = landmarks["clavicle_right_x"]
 
-    # Convert cm difference into pixel shift
-    shift = difference * 20.0
 
-    map_x = np.zeros((h, w), np.float32)
-    map_y = np.zeros((h, w), np.float32)
+    left_dist = abs(spine_x-lx)
+    right_dist = abs(rx-spine_x)
+
+
+    target_dist = (left_dist + right_dist)/2
+
+
+    left_scale = target_dist / left_dist
+    right_scale = target_dist / right_dist
+
+
+    # limit deformation
+    left_scale = np.clip(left_scale, 1 - MAX_CORRECTION,
+    1 + MAX_CORRECTION)
+    right_scale = np.clip(right_scale, 1 - MAX_CORRECTION,
+    1 + MAX_CORRECTION)
+
+
+    print("======== Anatomical Normalization ========")
+    print("Left scale :",left_scale)
+    print("Right scale:",right_scale)
+
+
+
+    map_x,map_y=np.meshgrid(
+        np.arange(w),
+        np.arange(h)
+    )
+
+    map_x=map_x.astype(np.float32)
+    map_y=map_y.astype(np.float32)
+
+
 
     for y in range(h):
 
         for x in range(w):
 
-            if x < center:
+            if x < spine_x:
 
-                alpha = (center - x) / center
+                d=spine_x-x
 
-                map_x[y, x] = x + shift * alpha
+                new_d=d/left_scale
+
+                map_x[y,x]=spine_x-new_d
+
 
             else:
 
-                alpha = (x - center) / center
+                d=x-spine_x
 
-                map_x[y, x] = x - shift * alpha
+                new_d=d/right_scale
 
-            map_y[y, x] = y
+                map_x[y,x]=spine_x+new_d
 
-    corrected = cv2.remap(
+
+
+    map_x=np.clip(map_x,0,w-1)
+
+
+    corrected=cv2.remap(
         img_cv2,
         map_x,
         map_y,
-        interpolation=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT
     )
+
 
     return corrected
 # ─────────────────────────────────────────────
@@ -746,160 +958,320 @@ async def analyze(file: UploadFile = File(...)):
     try:
         contents = await file.read()
         img_pil = Image.open(io.BytesIO(contents)).convert("RGB")
-
+        
         if not is_valid_xray(img_pil):
-            return JSONResponse({
-                "valid": False,
-                "message": "Please upload a valid chest X-ray image."
-            })
-
-        # ---------------------------------------------------
-        # CNN ROTATION DETECTION
-        # ---------------------------------------------------
+            return JSONResponse({"valid": False, "message": "Please upload a valid chest X-ray image."})
+        
         cnn_class, cnn_conf, normal_conf, rotated_conf = predict_image(img_pil)
-
-        # Regression model (display only)
+        
         model_left_cm, model_right_cm = predict_clavicle_distances(img_pil)
+        left_cm = model_left_cm
+        right_cm = model_right_cm
 
+        delta_cm = abs(left_cm - right_cm)
+
+        model_rotation_ratio = delta_cm / max(left_cm, right_cm)
         print(
             f"\n[Regression Model] "
             f"Left: {model_left_cm} cm | "
             f"Right: {model_right_cm} cm"
         )
-
-        cnn_signal = 1 if cnn_class == "rotated" else 0
-
-        # ---------------------------------------------------
-        # CONVERT IMAGE
-        # ---------------------------------------------------
+        
         img_cv2 = cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
-
-        h, w = img_cv2.shape[:2]
-
-        # ---------------------------------------------------
-        # LANDMARK DETECTION
-        # ---------------------------------------------------
         landmarks = detect_landmarks_xrv(img_cv2)
-
-        if landmarks is not None:
-
-            landmarks = refine_landmarks_using_regression(
-                landmarks,
-                model_left_cm,
-                model_right_cm
-            )
-
+        
+        h, w = img_cv2.shape[:2]
         if landmarks is None:
             landmarks = {
-                "spine_x": w // 2,
-                "spine_top_y": int(h * 0.1),
-                "spine_bottom_y": int(h * 0.85),
-                "clavicle_left_x": int(w * 0.30),
-                "clavicle_left_y": int(h * 0.20),
-                "clavicle_right_x": int(w * 0.70),
-                "clavicle_right_y": int(h * 0.20),
-                "image_w": w,
-                "image_h": h,
+                "spine_x": w // 2, "spine_top_y": int(h * 0.1), "spine_bottom_y": int(h * 0.85),
+                "clavicle_left_x": int(w * 0.28), "clavicle_left_y": int(h * 0.22),
+                "clavicle_right_x": int(w * 0.72), "clavicle_right_y": int(h * 0.22),
+                "image_w": w, "image_h": h,
             }
-
-        # ---------------------------------------------------
-        # DEBUG VISUALIZATION
-        # ---------------------------------------------------
+        
         debug_img = visualize_landmarks(img_cv2, landmarks)
-
         draw_clavicle_measurements(
             img_cv2,
             landmarks,
             os.path.join(OUTPUT_DIR, "before_correction.jpg")
         )
-
-        cv2.imwrite(
-            os.path.join(OUTPUT_DIR, "debug_landmarks.jpg"),
-            debug_img
-        )
-
-        # ---------------------------------------------------
-        # GEOMETRIC ANALYSIS
-        # ---------------------------------------------------
-        angle, left_cm, right_cm, rotation_ratio, direction, severity = calculate_correction_angle(
-            model_left_cm,
-            model_right_cm
-        )
-
-        mediastinal_shift, mediastinal_status = \
-            calculate_mediastinal_shift(landmarks)
+        cv2.imwrite(os.path.join(OUTPUT_DIR, "debug_landmarks.jpg"), debug_img)
+        
+        angle, landmark_left_cm, landmark_right_cm, landmark_rotation_ratio, direction, severity = calculate_correction_angle(landmarks)
+        left_cm = model_left_cm
+        right_cm = model_right_cm
+        # -----------------------------
+# Existing Parameters
+# -----------------------------
+        mediastinal_shift, mediastinal_status = calculate_mediastinal_shift(landmarks)
 
         scapular_status = calculate_scapular_position(landmarks)
 
-        geo_class = geometry_decision(angle, rotation_ratio)
+        spine_deviation, spine_status = calculate_spine_alignment(landmarks)
 
-        final_status = (
-            "ROTATED"
-            if geo_class == "rotated"
-            or (cnn_signal == 1 and cnn_conf > 70)
-            else "NORMAL"
+# -----------------------------
+# New Clinical Parameters
+# -----------------------------
+        heart_shift, heart_status = calculate_heart_shift(
+    landmarks
+)
+
+        trachea_deviation, trachea_status = calculate_trachea_deviation(
+    landmarks
+)
+
+        lung_symmetry, lung_symmetry_status = calculate_lung_symmetry(
+    landmarks
+)
+
+        clavicle_symmetry = calculate_clavicle_symmetry(
+    left_cm,
+    right_cm
+)
+
+        position_score, position_grade = calculate_position_score(
+            clavicle_symmetry,
+            mediastinal_shift,
+            spine_deviation,
+            lung_symmetry,
+            landmarks.get("lung_coverage", 0)
         )
+        if delta_cm <= 0.15:
+            final_status = "NORMAL"
 
-        corrected_b64 = None
-        post_left_cm = left_cm
-        post_right_cm = right_cm
-
-        # ---------------------------------------------------
-        # CORRECTION
-        # ---------------------------------------------------
-        if final_status == "ROTATED" and rotation_ratio > 0.15:
-
-    # Perform correction
-            corrected_cv2 = anatomical_warp_correction(
-                img_cv2,
-                model_left_cm,
-                model_right_cm
-            )
-
-        # Detect landmarks again on corrected image
-            corrected_landmarks = detect_landmarks_xrv(
-            corrected_cv2,
-            is_corrected=True
-            )
-
-            if corrected_landmarks is None:
-                corrected_landmarks = landmarks
-
-            draw_clavicle_measurements(
-                corrected_cv2,
-                corrected_landmarks,
-                os.path.join(OUTPUT_DIR, "after_correction.jpg")
-            )
-
-            # Until we have a better landmark detector, use the regression
-# prediction as the pre-correction measurement.
-
-            post_left_cm = model_left_cm
-            post_right_cm = model_right_cm
-
-            corrected_b64 = image_to_base64(corrected_cv2)
-
-            cv2.imwrite(
-                os.path.join(
-                OUTPUT_DIR,
-                f"corrected_{file.filename}"
-            ),
-            corrected_cv2
-        )
+        elif delta_cm <= 0.30:
+            final_status = "MILD ROTATION"
 
         else:
+            final_status = "ROTATED"
+        rotation_confidence = min((delta_cm / 0.30) * 100, 100)
 
-            print("\n" + "═" * 50)
-            print(" ✅ ALIGNMENT WITHIN NORMAL MARGINS — SKIPPING WARP")
-            print(
-                f" Left Clavicle: {left_cm} cm | "
-                f"Right Clavicle: {right_cm} cm"
+        
+        print("================================\n")
+        geo_class = geometry_decision(angle, landmark_rotation_ratio)
+        corrected_b64 = None
+        post_left_cm, post_right_cm = left_cm, right_cm 
+        best_score = position_score
+        improvement_percent = 0
+        after_symmetry = clavicle_symmetry
+        if (
+    final_status == "ROTATED"
+    and position_score < 95
+    and clavicle_symmetry < 95
+):
+            current_img = img_cv2.copy()
+            current_left = left_cm
+            current_right = right_cm
+            best_img = current_img.copy()
+
+            best_score = position_score
+
+            post_left_cm = left_cm
+            post_right_cm = right_cm
+
+            MAX_ITERATIONS = 5
+            
+            current_left = left_cm
+            current_right = right_cm
+            for iteration in range(MAX_ITERATIONS):
+
+                print(f"\n========== ITERATION {iteration+1} ==========")
+
+                lm = detect_landmarks_xrv(
+                    current_img,
+                    is_corrected=True
+                )
+
+                if lm is None:
+                    break
+
+                current_img = anatomical_warp_correction(
+                    current_img,
+                    lm
+                )
+
+                corrected_pil = Image.fromarray(
+                    cv2.cvtColor(current_img, cv2.COLOR_BGR2RGB)
+                )
+
+                current_left, current_right = predict_clavicle_distances(corrected_pil)
+                # Detect landmarks on the corrected image
+                lm = detect_landmarks_xrv(
+                    current_img,
+                    is_corrected=True
+                )
+
+                if lm is None:
+                    break
+                difference = abs(current_left - current_right)
+
+                # Recalculate positioning metrics for the corrected image
+                mediastinal_shift_new, _ = calculate_mediastinal_shift(lm)
+                spine_deviation_new, _ = calculate_spine_alignment(lm)
+                lung_symmetry_new, _ = calculate_lung_symmetry(lm)
+
+                clavicle_symmetry_new = calculate_clavicle_symmetry(
+                    current_left,
+                    current_right
+                )
+
+                current_score, _ = calculate_position_score(
+                    clavicle_symmetry_new,
+                    mediastinal_shift_new,
+                    spine_deviation_new,
+                    lung_symmetry_new,
+                    lm.get("lung_coverage", 0)
+                )
+                print(f"Current Clavicle Symmetry : {clavicle_symmetry_new:.1f}%")
+                print(f"Current Lung Symmetry     : {lung_symmetry_new:.1f}%")
+                print(f"Current Mediastinal Shift : {mediastinal_shift_new}px")
+                print(f"Current Spine Deviation   : {spine_deviation_new}px")
+                print(f"Current Position Score    : {current_score}/100")
+
+                print(f"Difference = {difference:.2f} cm")
+                print(f"Position Score = {current_score}")
+
+                before_difference = abs(left_cm - right_cm)
+                after_difference = abs(current_left - current_right)
+
+                improved = (
+    after_difference < before_difference
+    and clavicle_symmetry_new >= clavicle_symmetry
+    and current_score >= position_score
+)
+                previous_best = best_score
+                if improved:
+
+                    best_score = current_score
+
+                    best_img = current_img.copy()
+
+                    best_landmarks = lm.copy()
+
+                    post_left_cm = current_left
+
+                    post_right_cm = current_right
+
+                    print("✅ Accepted correction")
+
+                else:
+
+                    print("❌ Correction rejected")
+                    continue;
+
+                score_improvement=best_score-previous_best
+
+                # Stop if overall positioning is already excellent
+                if (
+    current_score >=95
+    and abs(current_left-current_right) <=0.10
+):
+                    break
+
+# Stop if score is no longer improving
+                if score_improvement < 0.5:
+                    print("Position score converged.")
+                    break
+
+            corrected_cv2 = best_img   
+            final_landmarks = detect_landmarks_xrv(
+                corrected_cv2,
+                is_corrected=True
             )
-            print("═" * 50 + "\n")
+            post_left_cm = round(post_left_cm, 2)
+            post_right_cm = round(post_right_cm, 2)  
+            before_diff = abs(left_cm - right_cm)
+            after_diff = abs(post_left_cm - post_right_cm)
+            before_symmetry = calculate_clavicle_symmetry(
+                left_cm,
+                right_cm
+            )
 
-        # ---------------------------------------------------
-        # RESPONSE
-        # ---------------------------------------------------
+            after_symmetry = calculate_clavicle_symmetry(
+    post_left_cm,
+    post_right_cm
+)
+            print(f"Difference Before : {before_diff:.2f} cm")
+            print(f"Difference After  : {after_diff:.2f} cm")
+
+            if after_diff < before_diff:
+                print("✅ Correction improved symmetry")
+            else:
+                print("⚠️ No improvement")
+            # ────────────────────────────────────────────────────────
+            # 🖥️ TERMINAL METRICS DASHBOARD (BEFORE VS AFTER)
+            # ────────────────────────────────────────────────────────
+            # ==========================================================
+#           CHEST X-RAY POSITIONING PARAMETERS
+# ==========================================================
+
+            print("\n" + "="*72)
+            print("              CHEST X-RAY POSITIONING PARAMETERS")
+            print("="*72)
+
+            print(f"{'Image':35}: {file.filename}")
+            print(f"{'Final Prediction':35}: {final_status}")
+            print(f"{'Rotation Direction':35}: {direction}")
+            print(f"{'Rotation Severity':35}: {severity}")
+            print(f"{'Estimated Rotation Angle':35}: {angle:.2f}°")
+            print(f"{'Rotation Ratio':35}: {model_rotation_ratio:.3f}")
+
+            print("-"*72)
+            print("OBJECTIVE 2 : ANATOMICAL POSITIONING PARAMETERS")
+            print("-"*72)
+
+            print(f"{'Left Clavicle Distance':35}: {left_cm:.2f} cm")
+            print(f"{'Right Clavicle Distance':35}: {right_cm:.2f} cm")
+            print(f"{'Clavicle Asymmetry':35}: {abs(left_cm-right_cm):.2f} cm")
+
+            print(f"{'Mediastinal Shift':35}: {mediastinal_shift} px")
+            print(f"{'Mediastinal Status':35}: {mediastinal_status}")
+
+            print(f"{'Scapular Position':35}: {scapular_status}")
+            print(f"{'Heart Shift':35}: {heart_shift} px")
+            print(f"{'Heart Status':35}: {heart_status}")
+
+            print(f"{'Trachea Deviation':35}: {trachea_deviation} px")
+            print(f"{'Trachea Status':35}: {trachea_status}")
+
+            print(f"{'Lung Symmetry':35}: {lung_symmetry:.1f}%")
+            print(f"{'Lung Symmetry Status':35}: {lung_symmetry_status}")
+
+            print(f"{'Clavicle Symmetry':35}: {clavicle_symmetry:.1f}%")
+
+            print(f"{'Position Quality Score':35}: {position_score}/100")
+            print(f"{'Position Grade':35}: {position_grade}")
+            print(f"{'Lung Coverage':35}: {landmarks.get('lung_coverage',0)} %")
+
+            print("-"*72)
+            print("AFTER CORRECTION")
+            print("-"*72)
+
+            print(f"{'Left Clavicle Distance':35}: {post_left_cm:.2f} cm")
+            print(f"{'Right Clavicle Distance':35}: {post_right_cm:.2f} cm")
+            print(f"{'Residual Asymmetry':35}: {abs(post_left_cm-post_right_cm):.2f} cm")
+
+            improvement = before_diff - after_diff
+            improvement_percent = (improvement / before_diff) * 100 if before_diff > 0 else 0
+            print(f"{'Improvement':35}: {improvement:.2f} cm")
+            print(f"{'Improvement (%)':35}: {improvement_percent:.1f}%")
+            if improvement > 0:
+                print(f"{'Correction Status':35}: SUCCESS")
+            else:
+                print(f"{'Correction Status':35}: NO IMPROVEMENT")
+
+            print("="*72 + "\n")
+            
+            # ────────────────────────────────────────────────────────
+
+            corrected_b64 = image_to_base64(corrected_cv2)
+            cv2.imwrite(os.path.join(OUTPUT_DIR, f"corrected_{file.filename}"), corrected_cv2)
+        else:
+            print("\n" + "═"*50)
+            print(" ✅ ALIGNMENT WITHIN NORMAL MARGINS — SKIPPING WARP")
+            print(f"  Left Clavicle: {left_cm} cm  |  Right Clavicle: {right_cm} cm")
+            print("═"*50 + "\n")
+            
         return JSONResponse({
             "valid": True,
             "final_prediction": final_status,
@@ -909,33 +1281,42 @@ async def analyze(file: UploadFile = File(...)):
             "mediastinal_shift": mediastinal_shift,
             "mediastinal_status": mediastinal_status,
             "scapular_status": scapular_status,
+            "spine_alignment": spine_status,
+            "spine_deviation": spine_deviation,
+
             "status": final_status,
             "direction": direction,
             "severity": severity,
             "angle": angle,
-            "rotation_ratio": rotation_ratio,
+            "rotation_ratio": model_rotation_ratio,
+            "landmark_rotation_ratio": landmark_rotation_ratio,
             "left_cm": left_cm,
             "right_cm": right_cm,
             "post_corrected_left_cm": post_left_cm,
             "post_corrected_right_cm": post_right_cm,
-            "original_img": image_to_base64(img_cv2),
-            "corrected_img": (
-                corrected_b64
-                if corrected_b64
-                else image_to_base64(img_cv2)
-            )
-        })
+            "heart_shift": heart_shift,
+            "heart_status": heart_status,
 
+            "trachea_deviation": trachea_deviation,
+            "trachea_status": trachea_status,
+
+            "lung_symmetry": lung_symmetry,
+            "lung_symmetry_status": lung_symmetry_status,
+
+            "clavicle_symmetry": clavicle_symmetry,
+            "post_clavicle_symmetry": after_symmetry,
+            "improvement_percent": improvement_percent,
+            "post_position_score": best_score,
+            "position_score": position_score,
+            "position_grade": position_grade,
+            "original_img": image_to_base64(img_cv2),
+            "corrected_img": corrected_b64 if corrected_b64 else image_to_base64(img_cv2),
+        })
     except Exception as e:
         print(f"❌ Error: {str(e)}")
         traceback.print_exc()
+        return JSONResponse({"valid": False, "message": f"Error: {str(e)}"})
 
-        return JSONResponse({
-            "valid": False,
-            "message": f"Error: {str(e)}"
-        })
-    
-    
 @app.get("/")
 def root():
     return {"message": "✅ Chest X-Ray Analysis API is running!"}
